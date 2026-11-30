@@ -17,7 +17,9 @@ fn main() {
         .set_version_info(VersionInfo::FILEVERSION, numeric_version)
         .set_version_info(VersionInfo::PRODUCTVERSION, numeric_version);
 
-    res.compile().expect("Failed to compile Windows resources");
+    if let Err(err) = res.compile() {
+        println!("cargo:warning=Skipping Windows resource compilation ({err})");
+    }
 }
 
 fn embed_settings_payload() {

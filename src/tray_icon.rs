@@ -78,6 +78,10 @@ fn load_embedded_app_icon() -> HICON {
         );
 
         if extracted == 0 {
+            let fallback = load_icon_from_embedded_ico_bytes();
+            if !fallback.is_invalid() {
+                return fallback;
+            }
             crate::diagnose::log_error(
                 "embedded tray icon could not be extracted",
                 std::io::Error::last_os_error(),
@@ -93,6 +97,55 @@ fn load_embedded_app_icon() -> HICON {
         } else {
             large_icon
         }
+    }
+}
+
+fn load_icon_from_embedded_ico_bytes() -> HICON {
+    const ICO_BYTES: &[u8] = include_bytes!("icons/redesign/quota-usage-monitor.ico");
+    if ICO_BYTES.len() < 6 {
+        return HICON::default();
+    }
+    let count = u16::from_le_bytes([ICO_BYTES[4], ICO_BYTES[5]]) as usize;
+    let mut best: Option<(usize, usize, u32)> = None;
+    for i in 0..count {
+        let off = 6 + i * 16;
+        if off + 16 > ICO_BYTES.len() {
+            break;
+        }
+        let w = if ICO_BYTES[off] == 0 { 256 } else { ICO_BYTES[off] as u32 };
+        let size = u32::from_le_bytes([
+            ICO_BYTES[off + 8],
+            ICO_BYTES[off + 9],
+            ICO_BYTES[off + 10],
+            ICO_BYTES[off + 11],
+        ]) as usize;
+        let data_off = u32::from_le_bytes([
+            ICO_BYTES[off + 12],
+            ICO_BYTES[off + 13],
+            ICO_BYTES[off + 14],
+            ICO_BYTES[off + 15],
+        ]) as usize;
+        if data_off + size <= ICO_BYTES.len() {
+            // Prefer 32x32 or 16x16 for crisp tray rendering
+            let score = if w == 32 { 3 } else if w == 16 { 2 } else { 1 };
+            if best.is_none_or(|(_, _, prev_score)| score > prev_score) {
+                best = Some((data_off, size, score));
+            }
+        }
+    }
+    let Some((data_off, size, _)) = best else {
+        return HICON::default();
+    };
+    unsafe {
+        CreateIconFromResourceEx(
+            &ICO_BYTES[data_off..data_off + size],
+            true,
+            0x00030000,
+            16,
+            16,
+            LR_DEFAULTCOLOR,
+        )
+        .unwrap_or_default()
     }
 }
 

@@ -608,16 +608,15 @@ fn set_window_mode_inner(
                 HWND_TOP,
             )
         } else {
-            // Taskbar visibility comes from the Explorer parent in child mode.
-            // A floating fallback is ordinary non-activating UI, not a global
-            // always-on-top window that can cover capture/system overlays.
+            // Floating window mode: always-on-top non-activating HUD above the taskbar.
             (
                 ((old.style as u32 & !WS_CHILD_STYLE) | WS_POPUP_STYLE) as i32,
-                (old.ex_style & !WS_EX_TOPMOST.0 as i32)
+                old.ex_style
+                    | WS_EX_TOPMOST.0 as i32
                     | WS_EX_LAYERED.0 as i32
                     | WS_EX_TOOLWINDOW.0 as i32
                     | WS_EX_NOACTIVATE.0 as i32,
-                HWND_NOTOPMOST,
+                HWND_TOPMOST,
             )
         };
 

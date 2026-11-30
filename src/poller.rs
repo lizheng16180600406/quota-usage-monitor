@@ -1024,9 +1024,22 @@ fn fetch_antigravity_usage_from_endpoint(
     token: &str,
 ) -> Result<UsageData, PollError> {
     let project = fetch_antigravity_project(base_url, token)?;
+    let mut fallback_weekly = UsageSection::default();
     if let Some(project) = project.as_deref() {
         match fetch_antigravity_quota_summary(base_url, token, project) {
-            Ok(data) => return Ok(data),
+            Ok((data, true)) => return Ok(data),
+            Ok((data, false)) => {
+                fallback_weekly = data.weekly.clone();
+                if let Ok(gemini_session) =
+                    fetch_antigravity_model_quota_filtered(base_url, token, Some(project), true)
+                {
+                    return Ok(UsageData {
+                        session: gemini_session,
+                        weekly: fallback_weekly,
+                    });
+                }
+                return Ok(data);
+            }
             Err(PollError::AuthRequired) => return Err(PollError::AuthRequired),
             Err(error) => diagnose::log(format!(
                 "Antigravity retrieveUserQuotaSummary failed, falling back to model quota: {error:?}"
@@ -1035,11 +1048,10 @@ fn fetch_antigravity_usage_from_endpoint(
     }
 
     let session = fetch_antigravity_model_quota(base_url, token, project.as_deref())?;
-    let weekly = UsageSection::default();
 
     Ok(UsageData {
         session,
-        weekly,
+        weekly: fallback_weekly,
     })
 }
 
@@ -1055,7 +1067,7 @@ fn fetch_antigravity_project(base_url: &str, token: &str) -> Result<Option<Strin
         .post(&format!("{base_url}/v1internal:loadCodeAssist"))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")
-        .set("User-Agent", "antigravity")
+        .set("User-Agent", "antigravity/hub/2.24.0")
         .send_json(&body)
     {
         Ok(resp) => resp,
@@ -1082,6 +1094,15 @@ fn fetch_antigravity_model_quota(
     token: &str,
     project: Option<&str>,
 ) -> Result<UsageSection, PollError> {
+    fetch_antigravity_model_quota_filtered(base_url, token, project, false)
+}
+
+fn fetch_antigravity_model_quota_filtered(
+    base_url: &str,
+    token: &str,
+    project: Option<&str>,
+    gemini_only: bool,
+) -> Result<UsageSection, PollError> {
     let agent = build_agent()?;
     let body = match project {
         Some(project) => serde_json::json!({ "project": project }),
@@ -1092,7 +1113,7 @@ fn fetch_antigravity_model_quota(
         .post(&format!("{base_url}/v1internal:fetchAvailableModels"))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")
-        .set("User-Agent", "antigravity")
+        .set("User-Agent", "antigravity/hub/2.24.0")
         .send_json(&body)
     {
         Ok(resp) => resp,
@@ -1116,7 +1137,11 @@ fn fetch_antigravity_model_quota(
 
     best_antigravity_section(response.models.into_iter().filter_map(|(model, info)| {
         let quota = info.quota_info?;
-        if !is_antigravity_display_model(&model) {
+        if gemini_only {
+            if !model.starts_with("gemini") {
+                return None;
+            }
+        } else if !is_antigravity_display_model(&model) {
             return None;
         }
         antigravity_section_from_quota(quota)
@@ -1128,7 +1153,7 @@ fn fetch_antigravity_quota_summary(
     base_url: &str,
     token: &str,
     project: &str,
-) -> Result<UsageData, PollError> {
+) -> Result<(UsageData, bool), PollError> {
     let agent = build_agent()?;
     let body = serde_json::json!({ "project": project });
 
@@ -1136,7 +1161,7 @@ fn fetch_antigravity_quota_summary(
         .post(&format!("{base_url}/v1internal:retrieveUserQuotaSummary"))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")
-        .set("User-Agent", "antigravity")
+        .set("User-Agent", "antigravity/hub/2.24.0")
         .send_json(&body)
     {
         Ok(resp) => resp,
@@ -1158,7 +1183,7 @@ fn fetch_antigravity_quota_summary(
         }
     };
 
-    antigravity_usage_from_summary(response).ok_or(PollError::RequestFailed)
+    antigravity_usage_from_summary_with_flag(response).ok_or(PollError::RequestFailed)
 }
 
 fn antigravity_section_from_quota(quota: AntigravityQuotaInfo) -> Option<UsageSection> {
@@ -1179,15 +1204,24 @@ fn antigravity_section_from_summary_bucket(
     })
 }
 
+#[allow(dead_code)]
 fn antigravity_usage_from_summary(response: AntigravityQuotaSummaryResponse) -> Option<UsageData> {
+    antigravity_usage_from_summary_with_flag(response).map(|(data, _)| data)
+}
+
+fn antigravity_usage_from_summary_with_flag(
+    response: AntigravityQuotaSummaryResponse,
+) -> Option<(UsageData, bool)> {
     let mut fallback = None;
 
     for group in response.groups.unwrap_or_default() {
         let is_gemini = is_antigravity_gemini_summary_group(&group);
         let usage = antigravity_usage_from_summary_group(group);
 
-        if is_gemini && usage.is_some() {
-            return usage;
+        if is_gemini {
+            if let Some(usage) = usage {
+                return Some((usage, true));
+            }
         }
 
         if fallback.is_none() {
@@ -1195,7 +1229,7 @@ fn antigravity_usage_from_summary(response: AntigravityQuotaSummaryResponse) -> 
         }
     }
 
-    fallback
+    fallback.map(|data| (data, false))
 }
 
 fn antigravity_usage_from_summary_group(group: AntigravityQuotaSummaryGroup) -> Option<UsageData> {
@@ -1642,33 +1676,106 @@ const SQLITE_ROW: c_int = 100;
 const SQLITE_DONE: c_int = 101;
 const SQLITE_OPEN_READONLY: c_int = 0x00000001;
 
-#[link(name = "winsqlite3")]
-extern "C" {
-    fn sqlite3_open_v2(
-        filename: *const c_char,
-        pp_db: *mut *mut c_void,
-        flags: c_int,
-        z_vfs: *const c_char,
-    ) -> c_int;
-    fn sqlite3_prepare_v2(
-        db: *mut c_void,
-        sql: *const c_char,
-        n_byte: c_int,
-        pp_stmt: *mut *mut c_void,
-        pz_tail: *mut *const c_char,
-    ) -> c_int;
-    fn sqlite3_bind_text(
-        stmt: *mut c_void,
-        index: c_int,
-        value: *const c_char,
-        n: c_int,
-        destructor: *const c_void,
-    ) -> c_int;
-    fn sqlite3_step(stmt: *mut c_void) -> c_int;
-    fn sqlite3_column_text(stmt: *mut c_void, col: c_int) -> *const c_uchar;
-    fn sqlite3_finalize(stmt: *mut c_void) -> c_int;
-    fn sqlite3_close_v2(db: *mut c_void) -> c_int;
-    fn sqlite3_errmsg(db: *mut c_void) -> *const c_char;
+type SqliteOpenV2Fn = unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
+type SqlitePrepareV2Fn = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut *mut c_void, *mut *const c_char) -> c_int;
+type SqliteBindTextFn = unsafe extern "C" fn(*mut c_void, c_int, *const c_char, c_int, *const c_void) -> c_int;
+type SqliteStepFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type SqliteColumnTextFn = unsafe extern "C" fn(*mut c_void, c_int) -> *const c_uchar;
+type SqliteFinalizeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type SqliteCloseV2Fn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type SqliteErrmsgFn = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+
+struct WinSqlite3 {
+    open_v2: SqliteOpenV2Fn,
+    prepare_v2: SqlitePrepareV2Fn,
+    bind_text: SqliteBindTextFn,
+    step: SqliteStepFn,
+    column_text: SqliteColumnTextFn,
+    finalize: SqliteFinalizeFn,
+    close_v2: SqliteCloseV2Fn,
+    errmsg: SqliteErrmsgFn,
+}
+
+unsafe impl Send for WinSqlite3 {}
+unsafe impl Sync for WinSqlite3 {}
+
+#[link(name = "Kernel32")]
+extern "system" {
+    fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+    fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *const c_void;
+}
+
+fn winsqlite3_api() -> Option<&'static WinSqlite3> {
+    static API: OnceLock<Option<WinSqlite3>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let dll_name: Vec<u16> = "winsqlite3.dll\0".encode_utf16().collect();
+        let module = LoadLibraryW(dll_name.as_ptr());
+        if module.is_null() {
+            return None;
+        }
+        macro_rules! load_sym {
+            ($name:literal, $ty:ty) => {{
+                let ptr = GetProcAddress(module, concat!($name, "\0").as_ptr() as *const c_char);
+                if ptr.is_null() {
+                    return None;
+                }
+                std::mem::transmute::<*const c_void, $ty>(ptr)
+            }};
+        }
+        Some(WinSqlite3 {
+            open_v2: load_sym!("sqlite3_open_v2", SqliteOpenV2Fn),
+            prepare_v2: load_sym!("sqlite3_prepare_v2", SqlitePrepareV2Fn),
+            bind_text: load_sym!("sqlite3_bind_text", SqliteBindTextFn),
+            step: load_sym!("sqlite3_step", SqliteStepFn),
+            column_text: load_sym!("sqlite3_column_text", SqliteColumnTextFn),
+            finalize: load_sym!("sqlite3_finalize", SqliteFinalizeFn),
+            close_v2: load_sym!("sqlite3_close_v2", SqliteCloseV2Fn),
+            errmsg: load_sym!("sqlite3_errmsg", SqliteErrmsgFn),
+        })
+    })
+    .as_ref()
+}
+
+unsafe fn sqlite3_open_v2(
+    filename: *const c_char,
+    pp_db: *mut *mut c_void,
+    flags: c_int,
+    z_vfs: *const c_char,
+) -> c_int {
+    winsqlite3_api().map_or(-1, |api| (api.open_v2)(filename, pp_db, flags, z_vfs))
+}
+unsafe fn sqlite3_prepare_v2(
+    db: *mut c_void,
+    sql: *const c_char,
+    n_byte: c_int,
+    pp_stmt: *mut *mut c_void,
+    pz_tail: *mut *const c_char,
+) -> c_int {
+    winsqlite3_api().map_or(-1, |api| (api.prepare_v2)(db, sql, n_byte, pp_stmt, pz_tail))
+}
+unsafe fn sqlite3_bind_text(
+    stmt: *mut c_void,
+    index: c_int,
+    value: *const c_char,
+    n: c_int,
+    destructor: *const c_void,
+) -> c_int {
+    winsqlite3_api().map_or(-1, |api| (api.bind_text)(stmt, index, value, n, destructor))
+}
+unsafe fn sqlite3_step(stmt: *mut c_void) -> c_int {
+    winsqlite3_api().map_or(-1, |api| (api.step)(stmt))
+}
+unsafe fn sqlite3_column_text(stmt: *mut c_void, col: c_int) -> *const c_uchar {
+    winsqlite3_api().map_or(std::ptr::null(), |api| (api.column_text)(stmt, col))
+}
+unsafe fn sqlite3_finalize(stmt: *mut c_void) -> c_int {
+    winsqlite3_api().map_or(-1, |api| (api.finalize)(stmt))
+}
+unsafe fn sqlite3_close_v2(db: *mut c_void) -> c_int {
+    winsqlite3_api().map_or(-1, |api| (api.close_v2)(db))
+}
+unsafe fn sqlite3_errmsg(db: *mut c_void) -> *const c_char {
+    winsqlite3_api().map_or(std::ptr::null(), |api| (api.errmsg)(db))
 }
 
 #[derive(Deserialize)]
@@ -1792,7 +1899,7 @@ fn cursor_state_db_path() -> Option<PathBuf> {
 
 fn read_cursor_access_token_from_state_db() -> Option<String> {
     let path = cursor_state_db_path()?;
-    match query_cursor_state_value(&path, CURSOR_ACCESS_TOKEN_KEY) {
+    let raw = match query_cursor_state_value(&path, CURSOR_ACCESS_TOKEN_KEY) {
         Ok(token) => token,
         Err(error) => {
             diagnose::log(format!(
@@ -1800,7 +1907,269 @@ fn read_cursor_access_token_from_state_db() -> Option<String> {
             ));
             query_cursor_state_value_from_copy(&path, CURSOR_ACCESS_TOKEN_KEY)
         }
+    }?;
+    decrypt_cursor_safe_storage_token(&raw)
+}
+
+#[repr(C)]
+struct CryptDataBlob {
+    cb_data: u32,
+    pb_data: *mut u8,
+}
+
+#[repr(C)]
+struct BcryptAuthenticatedCipherModeInfo {
+    cb_size: u32,
+    dw_info_version: u32,
+    pb_nonce: *mut u8,
+    cb_nonce: u32,
+    pb_auth_data: *mut u8,
+    cb_auth_data: u32,
+    pb_tag: *mut u8,
+    cb_tag: u32,
+    pb_mac_context: *mut u8,
+    cb_mac_context: u32,
+    cb_aad: u32,
+    cb_data: u64,
+    dw_flags: u32,
+}
+
+#[link(name = "Crypt32")]
+extern "system" {
+    fn CryptUnprotectData(
+        p_data_in: *const CryptDataBlob,
+        ppsz_data_descr: *mut *mut u16,
+        p_optional_entropy: *const CryptDataBlob,
+        pv_reserved: *mut c_void,
+        p_prompt_struct: *mut c_void,
+        dw_flags: u32,
+        p_data_out: *mut CryptDataBlob,
+    ) -> i32;
+}
+
+#[link(name = "Kernel32")]
+extern "system" {
+    fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+}
+
+#[link(name = "Bcrypt")]
+extern "system" {
+    fn BCryptOpenAlgorithmProvider(
+        ph_algorithm: *mut *mut c_void,
+        psz_alg_id: *const u16,
+        psz_implementation: *const u16,
+        dw_flags: u32,
+    ) -> i32;
+    fn BCryptSetProperty(
+        h_object: *mut c_void,
+        psz_property: *const u16,
+        pb_input: *const u8,
+        cb_input: u32,
+        dw_flags: u32,
+    ) -> i32;
+    fn BCryptGenerateSymmetricKey(
+        h_algorithm: *mut c_void,
+        ph_key: *mut *mut c_void,
+        pb_key_object: *mut u8,
+        cb_key_object: u32,
+        pb_secret: *const u8,
+        cb_secret: u32,
+        dw_flags: u32,
+    ) -> i32;
+    fn BCryptDecrypt(
+        h_key: *mut c_void,
+        pb_input: *const u8,
+        cb_input: u32,
+        p_padding_info: *mut c_void,
+        pb_iv: *mut u8,
+        cb_iv: u32,
+        pb_output: *mut u8,
+        cb_output: u32,
+        pcb_result: *mut u32,
+        dw_flags: u32,
+    ) -> i32;
+    fn BCryptDestroyKey(h_key: *mut c_void) -> i32;
+    fn BCryptCloseAlgorithmProvider(h_algorithm: *mut c_void, dw_flags: u32) -> i32;
+}
+
+fn decrypt_cursor_safe_storage_token(raw: &str) -> Option<String> {
+    let Some(b64_payload) = raw.strip_prefix("cursor-safe-storage:v1:") else {
+        return Some(raw.to_string());
+    };
+    let blob = base64_std_decode(b64_payload)?;
+    if blob.len() <= 3 + 12 + 16 {
+        return None;
     }
+    if &blob[..3] != b"v10" && &blob[..3] != b"v11" {
+        return None;
+    }
+    let master_key = read_cursor_os_crypt_master_key()?;
+    let nonce = &blob[3..15];
+    let ciphertext = &blob[15..blob.len() - 16];
+    let tag = &blob[blob.len() - 16..];
+    let plaintext = bcrypt_aes_gcm_decrypt(&master_key, nonce, ciphertext, tag)?;
+    String::from_utf8(plaintext).ok()
+}
+
+fn read_cursor_os_crypt_master_key() -> Option<Vec<u8>> {
+    let path = PathBuf::from(opencode_non_empty_env("APPDATA")?)
+        .join("Cursor")
+        .join("Local State");
+    let text = std::fs::read_to_string(path).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let enc_b64 = json
+        .get("os_crypt")
+        .and_then(|v| v.get("encrypted_key"))
+        .and_then(|v| v.as_str())?;
+    let enc_bytes = base64_std_decode(enc_b64)?;
+    let dpapi_blob = enc_bytes.strip_prefix(b"DPAPI")?;
+    dpapi_unprotect(dpapi_blob)
+}
+
+fn dpapi_unprotect(data: &[u8]) -> Option<Vec<u8>> {
+    let in_blob = CryptDataBlob {
+        cb_data: data.len() as u32,
+        pb_data: data.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CryptDataBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pb_data.is_null() {
+        return None;
+    }
+    let result = unsafe {
+        let slice = std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
+        let vec = slice.to_vec();
+        LocalFree(out_blob.pb_data as *mut c_void);
+        vec
+    };
+    Some(result)
+}
+
+fn bcrypt_aes_gcm_decrypt(
+    key: &[u8],
+    nonce: &[u8],
+    ciphertext: &[u8],
+    tag: &[u8],
+) -> Option<Vec<u8>> {
+    let alg_name: Vec<u16> = "AES\0".encode_utf16().collect();
+    let prop_name: Vec<u16> = "ChainingMode\0".encode_utf16().collect();
+    let mode_wide: Vec<u16> = "ChainingModeGCM\0".encode_utf16().collect();
+    let mode_bytes = unsafe {
+        std::slice::from_raw_parts(mode_wide.as_ptr() as *const u8, mode_wide.len() * 2)
+    };
+
+    unsafe {
+        let mut h_alg: *mut c_void = std::ptr::null_mut();
+        if BCryptOpenAlgorithmProvider(&mut h_alg, alg_name.as_ptr(), std::ptr::null(), 0) != 0 {
+            return None;
+        }
+        if BCryptSetProperty(
+            h_alg,
+            prop_name.as_ptr(),
+            mode_bytes.as_ptr(),
+            mode_bytes.len() as u32,
+            0,
+        ) != 0
+        {
+            BCryptCloseAlgorithmProvider(h_alg, 0);
+            return None;
+        }
+        let mut h_key: *mut c_void = std::ptr::null_mut();
+        if BCryptGenerateSymmetricKey(
+            h_alg,
+            &mut h_key,
+            std::ptr::null_mut(),
+            0,
+            key.as_ptr(),
+            key.len() as u32,
+            0,
+        ) != 0
+        {
+            BCryptCloseAlgorithmProvider(h_alg, 0);
+            return None;
+        }
+
+        let mut nonce_buf = nonce.to_vec();
+        let mut tag_buf = tag.to_vec();
+        let mut auth_info = BcryptAuthenticatedCipherModeInfo {
+            cb_size: std::mem::size_of::<BcryptAuthenticatedCipherModeInfo>() as u32,
+            dw_info_version: 1,
+            pb_nonce: nonce_buf.as_mut_ptr(),
+            cb_nonce: nonce_buf.len() as u32,
+            pb_auth_data: std::ptr::null_mut(),
+            cb_auth_data: 0,
+            pb_tag: tag_buf.as_mut_ptr(),
+            cb_tag: tag_buf.len() as u32,
+            pb_mac_context: std::ptr::null_mut(),
+            cb_mac_context: 0,
+            cb_aad: 0,
+            cb_data: 0,
+            dw_flags: 0,
+        };
+
+        let mut out_buf = vec![0u8; ciphertext.len()];
+        let mut cb_result: u32 = 0;
+        let status = BCryptDecrypt(
+            h_key,
+            ciphertext.as_ptr(),
+            ciphertext.len() as u32,
+            &mut auth_info as *mut _ as *mut c_void,
+            std::ptr::null_mut(),
+            0,
+            out_buf.as_mut_ptr(),
+            out_buf.len() as u32,
+            &mut cb_result,
+            0,
+        );
+        BCryptDestroyKey(h_key);
+        BCryptCloseAlgorithmProvider(h_alg, 0);
+        if status != 0 {
+            return None;
+        }
+        out_buf.truncate(cb_result as usize);
+        Some(out_buf)
+    }
+}
+
+fn base64_std_decode(input: &str) -> Option<Vec<u8>> {
+    let trimmed = input.trim().trim_end_matches('=');
+    if trimmed.len() % 4 == 1 {
+        return None;
+    }
+    let mut output = Vec::with_capacity(trimmed.len() * 3 / 4);
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for byte in trimmed.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return None,
+        } as u32;
+        buffer = (buffer << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            output.push(((buffer >> bits) & 0xff) as u8);
+        }
+    }
+    Some(output)
 }
 
 fn query_cursor_state_value_from_copy(path: &PathBuf, key: &str) -> Option<String> {

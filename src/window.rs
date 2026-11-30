@@ -140,6 +140,7 @@ struct AppState {
     drag_start_offset: i32,
 
     widget_visible: bool,
+    collapsed: bool,
     settings_pane_open: bool,
 }
 
@@ -861,6 +862,8 @@ struct SettingsFile {
     last_update_check_unix: Option<u64>,
     #[serde(default = "default_widget_visible")]
     widget_visible: bool,
+    #[serde(default)]
+    collapsed: bool,
     #[serde(default = "default_settings_pane_open")]
     settings_pane_open: bool,
     #[serde(default = "default_show_tray_icon")]
@@ -906,6 +909,7 @@ impl Default for SettingsFile {
             appearance: Appearance::default(),
             last_update_check_unix: None,
             widget_visible: true,
+            collapsed: false,
             settings_pane_open: default_settings_pane_open(),
             show_tray_icon: default_show_tray_icon(),
             show_provider_icons: default_show_provider_icons(),
@@ -1134,6 +1138,7 @@ fn persist_state_settings() -> Result<(), String> {
             appearance: s.appearance,
             last_update_check_unix: s.last_update_check_unix,
             widget_visible: s.widget_visible,
+            collapsed: s.collapsed,
             settings_pane_open: s.settings_pane_open,
             show_tray_icon: s.show_tray_icon,
             show_provider_icons: s.show_provider_icons,
@@ -3170,14 +3175,18 @@ fn total_widget_width_for(active_models: i32, language: LanguageId, appearance: 
         + sc(RIGHT_MARGIN)
 }
 
+const COLLAPSED_WIDGET_WIDTH: i32 = 36;
+const COLLAPSE_CHEVRON_WIDTH: i32 = 16;
+
 fn total_widget_width() -> i32 {
-    let (active_models, language, appearance) = {
+    let (collapsed, active_models, language, appearance) = {
         let state = lock_state();
         state
             .as_ref()
             .map(|s| {
                 let visibility = effective_provider_visibility(s);
                 (
+                    s.collapsed,
                     active_model_count(
                         visibility[0],
                         visibility[1],
@@ -3191,9 +3200,13 @@ fn total_widget_width() -> i32 {
                     s.appearance,
                 )
             })
-            .unwrap_or((1, LanguageId::English, Appearance::default()))
+            .unwrap_or((false, 1, LanguageId::English, Appearance::default()))
     };
-    total_widget_width_for(active_models, language, appearance)
+    if collapsed {
+        sc(COLLAPSED_WIDGET_WIDTH)
+    } else {
+        total_widget_width_for(active_models, language, appearance) + sc(COLLAPSE_CHEVRON_WIDTH)
+    }
 }
 
 fn claude_accent_color() -> Color {
@@ -3298,8 +3311,23 @@ pub fn run() {
                         }
                     } else {
                         diagnose::log(format!(
-                            "startup aborted: another instance owns {name}"
+                            "startup aborted: another instance owns {name}; signaling settings"
                         ));
+                        let class_name = native_interop::wide_str("QuotaUsage");
+                        if let Ok(existing) = unsafe {
+                            FindWindowW(PCWSTR::from_raw(class_name.as_ptr()), PCWSTR::null())
+                        } {
+                            if !existing.is_invalid() {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        existing,
+                                        WM_COMMAND,
+                                        WPARAM(IDM_SETTINGS as usize),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                        }
                         return;
                     }
                 }
@@ -3516,6 +3544,7 @@ pub fn run() {
                 drag_start_client_x: 0,
                 drag_start_offset: 0,
                 widget_visible: settings.widget_visible,
+                collapsed: settings.collapsed,
                 settings_pane_open: settings.settings_pane_open,
             });
         }
@@ -3796,6 +3825,7 @@ fn render_layered_to(target: Option<HWND>) -> bool {
         show_provider_icons,
         show_session_window,
         show_weekly_window,
+        collapsed,
     ) = {
         let state = lock_state();
         match state.as_ref() {
@@ -3848,6 +3878,7 @@ fn render_layered_to(target: Option<HWND>) -> bool {
                     s.show_provider_icons,
                     s.show_session_window,
                     s.show_weekly_window,
+                    s.collapsed,
                 )
             }
             None => {
@@ -3918,63 +3949,82 @@ fn render_layered_to(target: Option<HWND>) -> bool {
         // Render once with the actual taskbar background colour.
         // Using an opaque background lets us use CLEARTYPE_QUALITY for
         // sub-pixel font rendering that matches the rest of the OS.
-        paint_content(
-            mem_dc,
-            width,
-            height,
-            is_dark,
-            appearance,
-            &bg_color,
-            &text_color,
-            &accent,
-            &track,
-            language,
-            strings,
-            session_pct,
-            &session_text,
-            weekly_pct,
-            &weekly_text,
-            codex_session_pct,
-            &codex_session_text,
-            codex_weekly_pct,
-            &codex_weekly_text,
-            antigravity_session_pct,
-            &antigravity_session_text,
-            antigravity_weekly_pct,
-            &antigravity_weekly_text,
-            opencode_session_pct,
-            &opencode_session_text,
-            opencode_weekly_pct,
-            &opencode_weekly_text,
-            cursor_session_pct,
-            &cursor_session_text,
-            cursor_weekly_pct,
-            &cursor_weekly_text,
-            grok_session_pct,
-            &grok_session_text,
-            grok_weekly_pct,
-            &grok_weekly_text,
-            copilot_session_pct,
-            &copilot_session_text,
-            copilot_weekly_pct,
-            &copilot_weekly_text,
-            show_claude_code,
-            show_codex,
-            show_antigravity,
-            show_opencode,
-            show_cursor,
-            show_grok,
-            show_copilot,
-            show_provider_icons,
-            show_session_window,
-            show_weekly_window,
-            &codex_accent,
-            &antigravity_accent,
-            &opencode_accent,
-            &cursor_accent,
-            &grok_accent,
-            &copilot_accent,
-        );
+        if collapsed {
+            paint_collapsed_pill(
+                mem_dc,
+                width,
+                height,
+                is_dark,
+                appearance,
+                &bg_color,
+                &text_color,
+                &[
+                    (show_codex, codex_accent),
+                    (show_antigravity, antigravity_accent),
+                    (show_cursor, cursor_accent),
+                    (show_claude_code, accent),
+                ],
+            );
+        } else {
+            paint_content(
+                mem_dc,
+                width,
+                height,
+                is_dark,
+                appearance,
+                &bg_color,
+                &text_color,
+                &accent,
+                &track,
+                language,
+                strings,
+                session_pct,
+                &session_text,
+                weekly_pct,
+                &weekly_text,
+                codex_session_pct,
+                &codex_session_text,
+                codex_weekly_pct,
+                &codex_weekly_text,
+                antigravity_session_pct,
+                &antigravity_session_text,
+                antigravity_weekly_pct,
+                &antigravity_weekly_text,
+                opencode_session_pct,
+                &opencode_session_text,
+                opencode_weekly_pct,
+                &opencode_weekly_text,
+                cursor_session_pct,
+                &cursor_session_text,
+                cursor_weekly_pct,
+                &cursor_weekly_text,
+                grok_session_pct,
+                &grok_session_text,
+                grok_weekly_pct,
+                &grok_weekly_text,
+                copilot_session_pct,
+                &copilot_session_text,
+                copilot_weekly_pct,
+                &copilot_weekly_text,
+                show_claude_code,
+                show_codex,
+                show_antigravity,
+                show_opencode,
+                show_cursor,
+                show_grok,
+                show_copilot,
+                show_provider_icons,
+                show_session_window,
+                show_weekly_window,
+                &codex_accent,
+                &antigravity_accent,
+                &opencode_accent,
+                &cursor_accent,
+                &grok_accent,
+                &copilot_accent,
+            );
+            draw_collapse_chevron(mem_dc, width, height, appearance, &text_color, false);
+        }
         // GDI drawing may still be queued when we read the DIB directly for
         // alpha processing and pass it to UpdateLayeredWindow.
         let gdi_flush_succeeded = GdiFlush().as_bool();
@@ -3982,10 +4032,10 @@ fn render_layered_to(target: Option<HWND>) -> bool {
         // System mode blends with the taskbar. High contrast modes use a solid
         // backdrop, so text stays legible even over translucent wallpapers.
         let bg_bgr = bg_color.to_colorref();
-        let bg_alpha = if appearance.palette == Palette::System {
-            1u32
-        } else {
+        let bg_alpha = if !_embedded || appearance.palette != Palette::System {
             255u32
+        } else {
+            1u32
         };
         let pixel_data = std::slice::from_raw_parts_mut(bits as *mut u32, pixel_count);
         for px in pixel_data.iter_mut() {
@@ -4059,6 +4109,132 @@ fn render_layered_to(target: Option<HWND>) -> bool {
         // Cleanup
         cleanup();
         succeeded
+    }
+}
+
+fn paint_collapsed_pill(
+    hdc: HDC,
+    width: i32,
+    height: i32,
+    is_dark: bool,
+    appearance: Appearance,
+    bg: &Color,
+    text_color: &Color,
+    provider_dots: &[(bool, Color)],
+) {
+    unsafe {
+        let is_dark = appearance.is_dark(is_dark);
+        let client_rect = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        let bg_brush = CreateSolidBrush(COLORREF(bg.to_colorref()));
+        FillRect(hdc, &client_rect, bg_brush);
+        let _ = DeleteObject(bg_brush);
+
+        // Subtle pill backdrop
+        let pill_color = if is_dark {
+            native_interop::colorref(48, 48, 52)
+        } else {
+            native_interop::colorref(228, 228, 232)
+        };
+        let border_color = if is_dark {
+            native_interop::colorref(88, 88, 94)
+        } else {
+            native_interop::colorref(180, 180, 188)
+        };
+        let pill_brush = CreateSolidBrush(COLORREF(pill_color));
+        let pill_pen = CreatePen(PS_SOLID, 1, COLORREF(border_color));
+        let old_brush = SelectObject(hdc, pill_brush);
+        let old_pen = SelectObject(hdc, pill_pen);
+        let margin_x = sc(3);
+        let margin_y = sc(6);
+        let _ = RoundRect(
+            hdc,
+            margin_x,
+            margin_y,
+            width - margin_x,
+            height - margin_y,
+            sc(10),
+            sc(10),
+        );
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        let _ = DeleteObject(pill_brush);
+        let _ = DeleteObject(pill_pen);
+
+        // Draw expand chevron "‹"
+        draw_collapse_chevron(hdc, width, height, appearance, text_color, true);
+
+        // Draw tiny status dots along the bottom of the pill for active providers
+        let active_colors: Vec<Color> = provider_dots
+            .iter()
+            .filter_map(|(enabled, color)| enabled.then_some(*color))
+            .take(3)
+            .collect();
+        if !active_colors.is_empty() {
+            let dot_size = sc(4).max(3);
+            let dot_gap = sc(3).max(2);
+            let total_w = active_colors.len() as i32 * dot_size
+                + (active_colors.len() as i32 - 1) * dot_gap;
+            let start_x = (width - total_w) / 2;
+            let dot_y = height - margin_y - dot_size - sc(3);
+            for (idx, color) in active_colors.iter().enumerate() {
+                let dx = start_x + idx as i32 * (dot_size + dot_gap);
+                let b = CreateSolidBrush(COLORREF(color.to_colorref()));
+                let r = RECT {
+                    left: dx,
+                    top: dot_y,
+                    right: dx + dot_size,
+                    bottom: dot_y + dot_size,
+                };
+                FillRect(hdc, &r, b);
+                let _ = DeleteObject(b);
+            }
+        }
+    }
+}
+
+fn draw_collapse_chevron(
+    hdc: HDC,
+    width: i32,
+    height: i32,
+    appearance: Appearance,
+    text_color: &Color,
+    collapsed: bool,
+) {
+    unsafe {
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, COLORREF(text_color.to_colorref()));
+        let font = create_widget_font(appearance);
+        let old_font = SelectObject(hdc, font);
+        let glyph: Vec<u16> = if collapsed { "‹" } else { "›" }.encode_utf16().collect();
+        let mut rect = if collapsed {
+            RECT {
+                left: 0,
+                top: sc(4),
+                right: width,
+                bottom: height - sc(10),
+            }
+        } else {
+            RECT {
+                left: width - sc(COLLAPSE_CHEVRON_WIDTH),
+                top: 0,
+                right: width - sc(2),
+                bottom: height,
+            }
+        };
+        let mut mutable_glyph = glyph;
+        DrawTextW(
+            hdc,
+            &mut mutable_glyph,
+            &mut rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        SelectObject(hdc, old_font);
+        let _ = DeleteObject(font);
     }
 }
 
@@ -4781,12 +4957,15 @@ fn floating_window_position(
         .saturating_sub(width)
         .max(0);
     let offset = offset.clamp(0, max_offset);
+    let right_pad = sc(12);
+    let bottom_pad = sc(56);
     let requested_x = if anchor_left {
-        monitor_rect.left
+        monitor_rect.left + right_pad
     } else {
         monitor_rect
             .right
             .saturating_sub(width)
+            .saturating_sub(right_pad)
             .saturating_sub(offset)
     };
     let max_x = monitor_rect
@@ -4802,6 +4981,7 @@ fn floating_window_position(
         y: monitor_rect
             .bottom
             .saturating_sub(height)
+            .saturating_sub(bottom_pad)
             .clamp(monitor_rect.top, max_y),
         width,
         height,
@@ -5439,7 +5619,17 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONDOWN => {
             let client_x = (lparam.0 & 0xFFFF) as i16 as i32;
             let client_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            if !is_drag_handle_point(client_x, client_y) {
+            let is_collapsed = lock_state().as_ref().is_some_and(|s| s.collapsed);
+            if is_collapsed || !is_drag_handle_point(client_x, client_y) {
+                {
+                    let mut state = lock_state();
+                    if let Some(s) = state.as_mut() {
+                        s.collapsed = !s.collapsed;
+                    }
+                }
+                let _ = persist_state_settings();
+                position_at_taskbar_without_save();
+                render_layered();
                 return LRESULT(0);
             }
 
