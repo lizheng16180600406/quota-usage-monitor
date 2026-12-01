@@ -134,6 +134,8 @@ struct AntigravityAuthFile {
 #[derive(Deserialize)]
 struct AntigravityTokenData {
     access_token: String,
+    #[serde(default)]
+    expiry: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -289,7 +291,7 @@ fn poll_codex() -> Result<UsageData, PollError> {
 }
 
 fn poll_antigravity() -> Result<UsageData, PollError> {
-    let creds = match read_antigravity_credentials() {
+    let mut creds = match read_antigravity_credentials() {
         Some(creds) => creds,
         None => {
             diagnose::log("Antigravity usage poll failed: no Antigravity credentials found");
@@ -297,7 +299,116 @@ fn poll_antigravity() -> Result<UsageData, PollError> {
         }
     };
 
-    fetch_antigravity_usage(&creds.access_token)
+    if is_antigravity_token_expired(&creds) {
+        cli_refresh_antigravity_token();
+        if let Some(refreshed) = read_antigravity_credentials() {
+            creds = refreshed;
+        }
+    }
+
+    match fetch_antigravity_usage(&creds.access_token) {
+        Ok(data) => Ok(data),
+        Err(PollError::AuthRequired) => {
+            cli_refresh_antigravity_token();
+            let refreshed = read_antigravity_credentials().ok_or(PollError::TokenExpired)?;
+            if refreshed.access_token == creds.access_token {
+                return Err(PollError::AuthRequired);
+            }
+            fetch_antigravity_usage(&refreshed.access_token)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn is_antigravity_token_expired(creds: &AntigravityTokenData) -> bool {
+    let Some(expiry) = creds
+        .expiry
+        .as_deref()
+        .and_then(|value| parse_iso8601(Some(value)))
+    else {
+        return false;
+    };
+    SystemTime::now()
+        .checked_add(Duration::from_secs(60))
+        .is_some_and(|threshold| expiry <= threshold)
+}
+
+fn cli_refresh_antigravity_token() {
+    let agy_path = resolve_windows_agy_path();
+    let is_cmd = agy_path.to_lowercase().ends_with(".cmd");
+    let is_ps1 = agy_path.to_lowercase().ends_with(".ps1");
+    diagnose::log(format!(
+        "attempting Windows Antigravity token refresh via {agy_path} models"
+    ));
+
+    let args: &[&str] = &["models"];
+    let mut cmd = if is_cmd {
+        let mut c = Command::new("cmd.exe");
+        c.arg("/c").arg(&agy_path).args(args);
+        c
+    } else if is_ps1 {
+        let mut c = Command::new("powershell.exe");
+        c.arg("-NoProfile")
+            .arg("-ExecutionPolicy")
+            .arg("Bypass")
+            .arg("-File")
+            .arg(&agy_path)
+            .args(args);
+        c
+    } else {
+        let mut c = Command::new(&agy_path);
+        c.args(args);
+        c
+    };
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(error) => {
+            diagnose::log_error("unable to spawn Windows Antigravity token refresh", error);
+            return;
+        }
+    };
+
+    wait_for_refresh(&mut child);
+}
+
+fn resolve_windows_agy_path() -> String {
+    for name in &["agy.exe", "agy.cmd", "agy.ps1", "agy"] {
+        if Command::new(name)
+            .arg("--help")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok()
+        {
+            return name.to_string();
+        }
+    }
+
+    for name in &["agy.exe", "agy.cmd", "agy.ps1", "agy"] {
+        if let Ok(output) = Command::new("where.exe")
+            .arg(name)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if let Some(first_line) = stdout.lines().next() {
+                    let path = first_line.trim().to_string();
+                    if !path.is_empty() {
+                        return path;
+                    }
+                }
+            }
+        }
+    }
+
+    "agy.exe".to_string()
 }
 
 fn refresh_or_fallback(mut creds: Credentials) -> Result<Credentials, PollError> {
